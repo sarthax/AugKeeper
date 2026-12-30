@@ -6,7 +6,7 @@
 -- answer before the next, and stops on anything unexpected. An unanswered bid is never sent again.
 --
 -- Request (0x04E) and reply (0x04C) layouts are from the server's handler (packet_system.cpp,
--- SmallPacket0x04E), as used by the ValSynth and GardenKeeper addons. The server charges the price
+-- SmallPacket0x04E), as used by the ValSynth addon. The server charges the price
 -- bid, not the price the seller asked, which is why bidding starts low.
 local buyer = {};
 

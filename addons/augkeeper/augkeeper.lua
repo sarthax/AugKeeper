@@ -54,7 +54,7 @@ function app.equipment(id)
     return { level = item.Level or 0, slots = item.Slots };
 end
 
--- Mog House flag, the same scan as the Porter and GardenKeeper addons.
+-- Mog House flag, the same scan as the Porter addon.
 local zone_flags, zone_offset = 0, 0;
 if (ashita.memory) then
     zone_flags = ashita.memory.find('FFXiMain.dll', 0,
