@@ -171,11 +171,14 @@ package.preload['imgui'] = function ()
         return pressed;
     end
     m.SetNextItemWidth = function () end
+    m.BeginCombo = function () return game.combo; end
     return m;
 end
 
 local function on_send(id, b)
     game.sent[#game.sent + 1] = { id = id, b = b };
+    if (id == 0x1A or id == 0xB6) then return game.server(id, b); end
+    if (id == 0x36 and u(b, 0x3A, 2) == 1015) then return game.store(b); end
     local sizes = { [0x36] = 0x20, [0x29] = 0x06 };
     if (game.deaf or b[2] ~= sizes[id] or #b ~= sizes[id] * 2) then return; end
     local function at(c, index)
@@ -214,13 +217,14 @@ local inventory = {
 local entity = {
     GetRawEntity = function (_, i) return game.chest_distance[i] and true or nil; end,
     GetServerId = function (_, i) return 17924360 + i - 264; end,
+    GetName = function (_, i) return game.names and game.names[i] or 'Chest'; end,
     GetDistance = function (_, i) return game.chest_distance[i] ^ 2; end,
     GetStatus = function () return game.status; end,
     GetLocalPositionX = function () return game.position[1]; end,
     GetLocalPositionY = function () return game.position[2]; end,
 };
 local party = { GetMemberTargetIndex = function () return 1; end, GetMemberZone = function () return game.zone; end,
-    GetMemberIsActive = function () return 1; end };
+    GetMemberIsActive = function () return 1; end, GetMemberName = function () return 'Tester'; end };
 local memory = {
     GetInventory = function () return inventory; end, GetEntity = function () return entity; end,
     GetParty = function () return party; end,
@@ -620,5 +624,385 @@ check(not shown('##ak_load1'), 'deleted');
 game.bags[0] = {}; game.bags[5] = {}; give(5, 400, 1);
 frame();
 check(not shown('##ak_use') and shown('##ak_bring'), 'stored copy has to be moved first');
+
+----------------------------------------------------------------
+-- dungeon augments
+----------------------------------------------------------------
+local dungeon = require('dungeon');
+local npc = require('npc');
+
+local unread = 0;
+for _, r in ipairs(require('dungeon_data')) do
+    check(dungeon.preset(r[1], r[2], r[3], r[4]).lines == r[5], 'preset ' .. r[1] .. r[2] .. r[3] .. r[4]);
+    for _, line in ipairs(r[5]) do
+        for _, part in ipairs(dungeon.parse(line) or {}) do check(part.stat ~= '' and part.value, 'parsed ' .. line); end
+    end
+end
+check(dungeon.parse('STR/DEX+5')[2].stat == 'DEX' and dungeon.parse('HP+15 MP+15')[2].value == 15, 'parse');
+check(dungeon.best_tier(99) == 5 and dungeon.best_tier(20) == 2 and not dungeon.best_tier(19), 'tiers by level');
+
+local d = { id = 400, augments = {}, dungeon = { tier = 2, color = 'Red', letter = 'A', goal = 'HQ', have = 'none' } };
+check(table.concat(dungeon.steps(d), ',') == 'NQ,HQ', 'two trades');
+local need_d = dungeon.needs({ s4 = d });
+check(need_d[8714] == 6 and need_d[3510] == 1, 'pells twice and one HQ item');
+d.dungeon.goal = 'NQ';
+check(dungeon.needs({ s4 = d })[3510] == nil, 'no HQ item for NQ');
+
+check(npc.storage('Silver 1211 Marble 1400 Rainbow 438').Silver == 1211, 'storage line');
+check(npc.storage('Silver Mirror 15 Riftsand 73').Silver == nil, 'a mirror is not a Silver pell');
+local talk = npc.talk_packet(0x01020304, 1015);
+check(#talk == 28 and talk[1] == 0x1A and talk[2] == 0x0E and u(talk, 4, 4) == 0x01020304 and u(talk, 8, 2) == 1015,
+    'talk packet');
+local rep = npc.reply_packet('Tester', 'How Many?', '3');
+check(#rep % 4 == 0 and rep[1] == 0xB6 and rep[2] * 2 == #rep and rep[5] == 0 and rep[6] == ('T'):byte()
+    and rep[#rep] == 0, 'reply packet');
+
+-- A fake Provisioner, Imperator and chest.
+local inbox, replies, blocked, shown_menus = {}, {}, 0, 0;
+local bank, badges, price = {}, 50000, 100;
+local function push(kind, text)
+    inbox[#inbox + 1] = string.rep('\0', 4) .. string.char(kind) .. '\0\0\0' .. 'Tester' .. string.rep('\0', 10) .. text .. '\0';
+end
+local function menu(...)
+    local out = {};
+    for _, s in ipairs({ ... }) do out[#out + 1] = '"' .. s .. '"'; end
+    push(0x0C, table.concat(out, ' '));
+end
+local talking, chosen, amount;
+game.server = function (id, b)
+    if (id == 0x1A) then
+        talking = u(b, 8, 2);
+        if (talking == 1015) then
+            menu('Dungeon Item Recycle', 'Information', 'Return Items', 'Convert to Badges');
+        else
+            menu('Badges of Gallantry Exchange', 'Information', 'Support Packages', 'Dungeon Items',
+                'Dungeon HQ Items', 'Support Food', 'No thanks.');
+        end
+        return;
+    end
+    local text = {};
+    for i = 21, #b do
+        if (b[i] == 0) then break; end
+        text[#text + 1] = string.char(b[i]);
+    end
+    local title, option = table.concat(text):match('^GMTELL%(Tester%): Question%((.-)%): Result %((.*)%)$');
+    replies[#replies + 1] = title .. '=' .. option;
+    check(option ~= 'Convert to Badges', 'never converts');
+    if (option == 'Information') then
+        push(0x1F, '==== Storage ====');
+        for _, names in ipairs({ { 'Red', 'Ochre', 'Gold', 'Green' }, { 'Silver', 'Marble', 'Rainbow' },
+                { 'Silver Mirror', 'Riftsand', 'Riftdross', 'Riftcinder' } }) do
+            local parts = {};
+            for _, n in ipairs(names) do parts[#parts + 1] = n .. ' ' .. (bank[n] or 0); end
+            push(0x1F, table.concat(parts, ' '));
+        end
+    elseif (option == 'Return Items' or option == '<<<') then
+        menu('Return Item', 'Red', 'Ochre', 'Gold', 'Green', 'Silver', 'Marble', 'Rainbow', '>>>');
+    elseif (option == '>>>') then
+        menu('Return Item', 'Silver Mirror', 'Riftsand', 'Riftdross', 'Riftcinder', '<<<');
+    elseif (title == 'Return Item') then
+        chosen = dungeon.by_name[option];
+        menu('Amount to Return', '1', '3', '6', '12', '24');
+    elseif (title == 'Amount to Return') then
+        bank[chosen.name] = bank[chosen.name] - tonumber(option);
+        give(0, chosen.id, tonumber(option));
+    elseif (option == 'Dungeon Items') then
+        local list = { 'Mog Pells' };
+        for _, item in ipairs(dungeon.ITEMS) do
+            if (item.pell) then list[#list + 1] = ('%-6s[%d B]'):format(item.name, price); end
+        end
+        menu(unpack(list));
+    elseif (option == 'Dungeon HQ Items') then
+        menu('HQ Upgrade Items', 'Silver Mirror [200 B]', 'Riftsand [400 B]', 'Riftdross [600 B]',
+            'Riftcinder [1600 B]');
+    elseif (title == 'Mog Pells') then
+        chosen = dungeon.by_name[option:match('^(%a+)')];
+        menu('How Many?', '1', '3', '6', '12', '24');
+    elseif (title == 'HQ Upgrade Items') then
+        chosen, amount = dungeon.by_name[option:match('^(.-) %[')], 1;
+        menu('Exchange Badges?', 'Yes', 'No');
+    elseif (title == 'How Many?') then
+        amount = tonumber(option);
+        menu('Exchange Badges?', 'Yes', 'No');
+    elseif (option == 'Yes') then
+        badges = badges - amount * chosen.price;
+        give(0, chosen.id, amount);
+        push(0x1F, 'You now have ' .. badges .. ' badges.');
+    end
+end
+
+local function run(n)
+    for _ = 1, n do
+        while (#inbox > 0) do
+            local data = table.remove(inbox, 1);
+            local e = { id = 0x17, data = data, blocked = false };
+            events.packet_in(e);
+            if (data:byte(5) == 0x0C) then
+                if (e.blocked) then blocked = blocked + 1; else shown_menus = shown_menus + 1; end
+            end
+        end
+        frame();
+    end
+end
+local function talks() local n = 0; for _, s in ipairs(game.sent) do n = n + (s.id == 0x1A and 1 or 0); end return n; end
+local function count(c, id) local n = 0; for _, it in ipairs(game.bags[c]) do if (it.Id == id) then n = n + it.Count; end end return n; end
+local function saw_text(text)
+    seen = {};
+    frame();
+    return saw(text);
+end
+
+events.packet_in({ id = 0x000A });
+clock = clock + 100;
+game.zone, game.position, game.status = 281, { 0, 0 }, 0;
+game.names = { [1000] = 'Dungeon Augment Chest', [1015] = 'Dungeon Provisioner', [1021] = 'Dungeon Imperator' };
+game.chest_distance[1000], game.chest_distance[1015], game.chest_distance[1021] = 3, 4, 5;
+for _, id in ipairs({ 8714, 8716, 3510, 3500 }) do
+    resources[id] = { Name = { 'Material' .. id }, Level = 0, Slots = 0, StackSize = 99 };
+end
+slot = 0;
+game.bags[0], game.bags[5] = {}, {};
+give(0, 400);
+give(0, 8714, 1);
+give(5, 8714, 2);
+
+game.tab = 'Planner';
+frame('ak_reset');
+frame('ak_reset');
+frame('ak_s4');
+frame('ak_p400_1');
+frame('ak_sysdun');
+check(saw_text('24 pells per step'), 'a Lv99 hat starts at tier 5');
+frame('ak_dt2');
+frame('ak_dcRed');
+check(saw_text('3 pells per step') and saw('Totals of the planned dungeon sets'), 'tier 2 Red, with totals');
+
+game.tab = 'Dungeon';
+check(saw_text('need 6: inventory 1, other bags 2, bank ?, to buy 3'), 'before the bank is read');
+check(talks() == 0, 'looking sends nothing');
+frame('ak_buy');
+check(saw_text('read the bank first'), 'no buying blind');
+
+bank = { Red = 2 };
+frame('ak_bank');
+run(8);
+check(talks() == 1 and replies[#replies] == 'Dungeon Item Recycle=Information', 'asked for the storage');
+check(saw_text('need 6: inventory 1, other bags 2, bank 2, to buy 1'), 'bank counted');
+check(blocked == 1 and shown_menus == 0, 'the answered menu never opens');
+
+frame('ak_dfetch');
+run(6);
+check(count(0, 8714) == 3 and count(5, 8714) == 0, 'moved from the satchel');
+
+game.type.ak_badgelimit = 200; frame();
+frame('ak_buy');
+check(saw_text('your limit is 200'), 'spend limit');
+game.type.ak_badgelimit = 5000; frame();
+
+local quiet = talks();
+frame('ak_return');
+check(talks() == quiet, 'returning waits for Confirm');
+frame('ak_erok');
+run(40);
+check(count(0, 8714) == 5 and bank.Red == 0 and talks() == quiet + 2, 'two returns of one');
+
+frame('ak_buy');
+check(saw_text('Buy these for 300 badges?') and talks() == quiet + 2, 'the price is shown first');
+frame('ak_erok');
+run(10);
+check(talks() == quiet + 2 and badges == 50000 and saw_text('Final check: spend 300 badges?'), 'a second confirm');
+local order = table.concat(game.buttons, ' ');
+check(order:find('ak_ercancel', 1, true) < order:find('ak_erspend', 1, true) and not order:find('ak_erok', 1, true),
+    'Cancel sits where the first button was');
+frame('ak_erspend');
+run(60);
+check(count(0, 8714) == 6 and count(0, 3510) == 1 and badges == 49700, ('bought: %d %d %d; %s; %s'):format(
+    count(0, 8714), count(0, 3510), badges, table.concat(replies, ' | '), tostring(game.said[#game.said])));
+check(saw_text('for 300 badges') and saw('Badges: 49700'), 'reports the spending');
+check(shown_menus == 0, 'no menu reached the game');
+run(5);
+check(badges == 49700, 'nothing is bought again');
+
+-- The chest trade is dormant: the window offers no way to it.
+frame();
+check(not table.concat(game.buttons, ' '):find('ak_dtrade', 1, true) and saw_text('Sets still to apply'),
+    'no chest trade on screen');
+require('ui_dungeon').CHEST_TRADE = true;
+
+-- NQ, then HQ, choosing the set in the chest's menu.
+local function clicks() local n = 0; for _, s in ipairs(game.sent) do n = n + (s.id == 0x36 and 1 or 0); end return n; end
+local trades = clicks();
+frame('ak_dtrade4');
+check(saw_text('choose in the chest menu: Red set A (NQ, tier 2)') and clicks() == trades, 'waits for Confirm');
+frame('ak_dok');
+check(clicks() == trades + 1, 'traded');
+local sent = game.sent[#game.sent].b;
+check(u(sent, 4, 4) == 17924360 + 1000 - 264 and u(sent, 0x3A, 2) == 1000, 'to the dungeon chest');
+run(3);
+check(count(0, 8714) == 3, 'three pells went');
+for _, it in ipairs(game.bags[0]) do if (it.Id == 400) then it.Extra = '\2\3'; end end
+run(2);
+frame('ak_dtrade4');
+check(saw_text('Red set A (HQ, tier 2)') and not saw('already augmented'), 'the HQ step');
+frame('ak_dok');
+run(3);
+check(count(0, 8714) == 0 and count(0, 3510) == 0, 'the rest went');
+check(saw_text('None.'), 'the piece is done');
+game.tab = 'Planner';
+frame();
+check(shown('T2 Red A HQ') and shown('done##ak_s4'), 'listed as done');
+
+-- The second page of the bank's return menu.
+give(0, 401);
+resources[401] = { Name = { 'Test Coat' }, Level = 45, Slots = 32 };
+frame('ak_s5');
+frame('ak_p401_1');
+frame('ak_sysdun');
+frame('ak_dcGold');
+game.tab = 'Dungeon';
+give(0, 8716, 12);
+bank = { Riftsand = 1 };
+frame('ak_bank');
+run(8);
+frame('ak_return');
+frame('ak_erok');
+run(30);
+check(count(0, 3500) == 1 and bank.Riftsand == 0, 'returned from the second page');
+
+-- Anything unexpected stops the visit: a changed price, then a menu that is not the bank's.
+game.tab = 'Planner';
+frame('ak_dt2');   -- Gold tier 2: 3 pells a step
+game.tab = 'Dungeon';
+for i = #game.bags[0], 1, -1 do if (game.bags[0][i].Id == 8716) then table.remove(game.bags[0], i); end end
+bank, price = {}, 150;
+frame('ak_bank');
+run(8);
+frame('ak_buy');
+frame('ak_erok');
+frame('ak_erspend');
+local n_replies, was = #replies, badges;
+run(20);
+check(badges == was and #replies == n_replies + 1 and saw_text('now costs 150 badges'), 'a changed price stops');
+price = 100;
+game.deaf = false;
+clock = clock + 20;
+local server = game.server;
+game.server = function (id) if (id == 0x1A) then menu('Teleport', 'Yes'); end end
+frame('ak_bank');
+local hidden = shown_menus;
+run(8);
+check(shown_menus == hidden + 1 and saw_text('unexpected menu'), 'left on screen for the player');
+game.server = function () end
+clock = clock + 20;
+frame('ak_bank');
+run(20);
+check(saw_text('there was no answer'), 'silence is reported');
+game.server = server;
+menu('Augment Set', 'A');
+hidden = shown_menus;
+run(1);
+check(shown_menus == hidden + 1, 'other menus are left alone');
+game.zone = 230;
+quiet = talks();
+frame('ak_bank');
+run(3);
+check(talks() == quiet and saw_text('go to the dungeon zone'), 'only in the zone');
+require('ui_dungeon').CHEST_TRADE = false;
+
+-- Augments planned before there is an item.
+game.zone = 281;
+clock = clock + 100;
+resources[402] = { Name = { 'Low Hat' }, Level = 45, Slots = 16 };
+game.bags[0], game.bags[5] = {}, {};
+give(0, 402);
+game.tab = 'Planner';
+frame('ak_reset');
+frame('ak_reset');
+frame('ak_s4');
+frame('ak_blankdun');
+frame('ak_dt5');
+frame('ak_dcRed');
+frame();
+check(shown('Head: no item yet  (T5 Red A '), 'planned with no item');
+game.tab = 'Dungeon';
+check(saw_text('need 48'), 'its pells are counted');
+game.tab = 'Planner';
+frame('ak_additem');
+frame('ak_p402_1');
+frame();
+check(shown('no item yet') and saw_text('tier 5 needs a Lv80 item'), 'too low for the tier');
+frame('ak_dt2');
+frame('ak_p402_1');
+frame();
+check(shown('Low Hat  (T2 Red'), 'an item added keeps the plan');
+frame('ak_dropitem');
+frame();
+check(shown('no item yet  (T2 Red'), 'and removed keeps it too');
+frame('ak_s6');
+frame('ak_blankmog');
+frame('ak_a' .. number('1:HP +5'));
+frame();
+check(shown('no item yet  (1'), 'Mog Garden augments without an item: ' .. tostring(shown('##ak_s6')));
+
+-- Bank all: one stack a trade, never two materials together.
+local stored = {};
+game.store = function (b)
+    check(b[0x3D] == 1, 'one stack a trade');
+    if (game.deaf) then return; end
+    for i, it in ipairs(game.bags[0]) do
+        if (it.Index == b[0x31]) then
+            check(u(b, 8, 4) == it.Count, 'the whole stack');
+            stored[#stored + 1] = it.Id;
+            table.remove(game.bags[0], i);
+            return;
+        end
+    end
+end
+game.bags[0] = {};
+give(0, 3500, 1);
+give(0, 8716, 12);
+give(0, 8714, 5);
+give(0, 400);
+game.tab = 'Dungeon';
+bank = {};
+frame('ak_bank');
+run(8);
+local before = clicks();
+frame('ak_store');
+check(clicks() == before and saw_text('one trade each'), 'listed before anything is traded');
+frame('ak_erok');
+run(20);
+check(clicks() == before + 3 and table.concat(stored, ' ') == '8714 8716 3500', 'stored: ' .. table.concat(stored, ' '));
+check(#game.bags[0] == 1 and saw_text('Stored Red 5 of 5, Gold 12 of 12, Riftsand 1 of 1.'), 'only materials went');
+give(0, 8714, 2);
+give(0, 8716, 2);
+before = clicks();
+game.deaf = true;
+frame('ak_store');
+frame('ak_erok');
+run(20);
+check(clicks() == before + 1 and saw_text('did not take the items'), 'a refused trade stops the rest');
+game.deaf = false;
+
+-- Picked by hand, without a plan.
+clock = clock + 100;
+game.bags[0] = {};
+game.combo = true;
+frame('ak_htrift');
+frame('ak_hi3500');
+game.type.ak_hcount = 2;
+frame();
+frame('ak_hbuy');
+check(saw_text('Buy these for 800 badges?') and saw('2 x Riftsand') == false, 'the price first');
+quiet, was = talks(), badges;
+command('/ak confirm');
+run(5);
+check(talks() == quiet and saw_text('Final check: spend 800 badges?'), 'typed confirm asks twice too');
+command('/ak confirm');
+run(60);
+check(count(0, 3500) == 2 and badges == was - 800, 'bought two Riftsand');
+frame('ak_hreturn');
+check(saw_text('you have 1 banked'), 'not more than is banked, counting what was just stored');
+game.combo = false;
 
 return passed;

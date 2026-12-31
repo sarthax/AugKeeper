@@ -4,6 +4,7 @@ local core = require('core');
 local data = require('data');
 local icons = require('icons');
 local tabs = require('ui_plan');
+local dungeon_ui = require('ui_dungeon');
 
 local ui = { is_open = { false }, tier = 1, search = { '' }, other_bags = { false }, ready_only = { false } };
 
@@ -204,6 +205,10 @@ function ui.render(app)
             end
             if (imgui.BeginTabItem('Planner')) then
                 tabs.planner(app, augment_list);
+                imgui.EndTabItem();
+            end
+            if (imgui.BeginTabItem('Dungeon')) then
+                dungeon_ui.tab(app);
                 imgui.EndTabItem();
             end
             if (imgui.BeginTabItem('Shopping')) then

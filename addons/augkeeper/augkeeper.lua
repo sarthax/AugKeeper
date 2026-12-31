@@ -1,7 +1,7 @@
 addon.name    = 'augkeeper';
 addon.author  = 'sarthax';
-addon.version = '0.4.0';
-addon.desc    = 'Plans augments, buys the catalysts and trades at Valhalla\'s Mog Garden chests, after you confirm.';
+addon.version = '0.5.0';
+addon.desc    = 'Plans Mog Garden and dungeon augments, gathers the materials and trades at Valhalla\'s Mog Garden chests, after you confirm.';
 
 require('common');
 local chat = require('chat');
@@ -14,8 +14,11 @@ local planner = require('planner');
 local buyer = require('buyer');
 local history = require('history');
 local gear_augments = require('gear_augments');
+local dungeon = require('dungeon');
+local npc = require('npc');
 
 local RESULT_WAIT = 10;   -- seconds to wait for the chest
+
 local MOVE_PAUSE = 0.6;   -- seconds between moves
 local MOVE_TIMEOUT = 5;
 local AH_COMMAND = '/s @ah';   -- Valhalla's command that opens the auction house
@@ -23,11 +26,14 @@ local AH_OPEN_WAIT = 10;
 local NO_AUCTION, RARE = 0x0040, 0x8000;   -- item flags
 
 local app = { log = {}, selected = {}, gear = nil, note = nil };
+local MENU_WAIT = 120;    -- seconds to choose the set in the dungeon chest's menu
+
 local state = { bags = nil, scanned = -10, confirming = nil, pending = nil, moves = nil,
-    order = nil, only = nil, opening = nil };
+    order = nil, only = nil, opening = nil,
+    offer = nil, errand = nil, bank = nil, badges = nil };
 
 -- plan: see planner.lua. prices: { i<item id> = { max, stack } }, 0 meaning never buy.
-local config = settings.load(T{ plan = T{}, sets = T{}, prices = T{}, budget = 0, stepped = true });
+local config = settings.load(T{ plan = T{}, sets = T{}, prices = T{}, budget = 0, stepped = true, badge_limit = 5000 });
 
 local function say(text)
     print(chat.header(addon.name):append(chat.message(text)));
@@ -49,7 +55,7 @@ end
 
 -- { level, slots } for equipment, nil for anything else.
 function app.equipment(id)
-    local item = resource(id);
+    local item = id and resource(id);
     if (not item or (item.Slots or 0) == 0) then return nil; end
     return { level = item.Level or 0, slots = item.Slots };
 end
@@ -116,7 +122,7 @@ function app.confirming() return state.confirming; end
 function app.moving() return state.moves ~= nil; end
 
 -- Any change of choice withdraws the list waiting for Confirm.
-function app.cancel() state.confirming = nil; end
+function app.cancel() state.confirming, state.offer, state.errand = nil, nil, nil; end
 
 function app.pick(ref)
     state.confirming = nil;
@@ -207,6 +213,7 @@ function app.can_trade(strip)
     if (state.pending) then return nil, 'waiting for the chest'; end
     if (state.moves) then return nil, 'moving items'; end
     if (app.buyer.active) then return nil, 'buying catalysts'; end
+    if (app.npc.active) then return nil, 'talking to an NPC'; end
     local plan, why = app.plan(strip);
     if (not plan) then return nil, why; end
     local chest, reason = app.chest(strip);
@@ -220,7 +227,7 @@ function app.prepare(strip)
     local plan, why, chest = app.can_trade(strip);
     if (not plan) then say('Cannot trade: ' .. why .. '.'); return; end
     plan.chest = chest.tier;
-    state.confirming = plan;
+    state.confirming, state.offer, state.errand = plan, nil, nil;
     local parts = {};
     for _, item in ipairs(plan.items) do parts[#parts + 1] = ('%s x%d'):format(app.name(item.id), item.count); end
     say(('Trade %s to the Tier %d chest? Press Confirm or type /ak confirm.'):format(table.concat(parts, ', '), chest.tier));
@@ -230,6 +237,8 @@ end
 
 -- Sends the one trade that was shown, and only if nothing changed since.
 function app.confirm()
+    if (state.offer) then return app.confirm_dungeon(); end
+    if (state.errand) then return app.confirm_errand(); end
     local shown = state.confirming;
     if (not shown or state.pending) then say('Nothing to confirm.'); return; end
     state.confirming = nil;
@@ -252,6 +261,7 @@ local function check_result()
     local p = state.pending;
     if (not p) then return; end
     scan(os.clock() - state.scanned > 0.5);
+    if (p.plan.slot) then return app.check_dungeon(p); end
     local name = app.name(p.plan.items[p.plan.strip and 2 or 1].id);
     if (core.consumed(state.bags, p.plan)) then
         state.pending = nil;
@@ -269,7 +279,7 @@ end
 
 function app.fetch()
     state.confirming = nil;
-    if (state.moves or app.buyer.active) then return; end
+    if (state.moves or app.buyer.active or app.npc.active) then return; end
     scan(true);
     local moves, short = core.fetch_moves(state.bags, app.gear, app.selected, app.access());
     for _, id in ipairs(short) do say(('Not enough %s within reach.'):format(app.name(id))); end
@@ -280,7 +290,11 @@ function app.fetch()
     state.moves = moves;
 end
 
-function app.stop() state.moves, state.confirming = nil, nil; end
+function app.stop()
+    if (state.pending and state.pending.plan.slot) then state.pending = nil; end
+    state.moves, state.confirming, state.offer, state.errand = nil, nil, nil, nil;
+    app.npc:stop('you stopped it');
+end
 
 local function slot_in(bags, c, index)
     for _, item in ipairs(bags[c] or {}) do
@@ -340,7 +354,7 @@ function app.plans() return config.plan; end
 local function was(item) return gear_augments.text(gear_augments.read(item.extra)); end
 
 local function changed()
-    state.order, app.note = nil, nil;
+    state.order, state.offer, state.errand, app.note = nil, nil, nil, nil;
     settings.save();
 end
 
@@ -385,7 +399,43 @@ end
 
 -- augments: what is on the copy that was picked, so that copy is the one the plan follows.
 function app.plan_item(slot, id, augments)
-    config.plan[planner.key(slot)] = T{ id = id, augments = T{}, done = false, was = augments or '' };
+    local piece = config.plan[planner.key(slot)];
+    if (piece and not piece.id) then
+        local why = app.misfit(piece, slot, id);
+        if (why) then app.note = ('%s cannot take this plan: %s.'):format(app.name(id), why); return; end
+        piece.id, piece.was, piece.done = id, augments or '', false;
+    else
+        config.plan[planner.key(slot)] = T{ id = id, augments = T{}, done = false, was = augments or '' };
+    end
+    changed();
+end
+
+-- Why an item cannot be added to augments already planned, or nil.
+function app.misfit(piece, slot, id)
+    local equipment = app.equipment(id);
+    if (not equipment or not planner.fits(equipment.slots, slot)) then return 'it does not go in this slot'; end
+    local d = piece.dungeon;
+    if (d and equipment.level < dungeon.TIERS[d.tier].level) then
+        return ('tier %d needs a Lv%d item'):format(d.tier, dungeon.TIERS[d.tier].level);
+    end
+    for _, augment in ipairs(planner.augments(piece)) do
+        local why = core.unfit(equipment, augment);
+        if (why) then return augment.name .. ' ' .. why; end
+    end
+end
+
+-- A slot planned before there is an item for it. system: 'mog' or 'dungeon'.
+function app.plan_blank(slot, system)
+    if (config.plan[planner.key(slot)]) then return; end
+    config.plan[planner.key(slot)] = T{ augments = T{}, done = false };
+    if (system == 'dungeon') then app.set_system(slot, 'dungeon'); else changed(); end
+end
+
+-- Takes the item out of a slot and keeps its planned augments.
+function app.drop_item(slot)
+    local piece = config.plan[planner.key(slot)];
+    if (not piece) then return; end
+    piece.id, piece.was, piece.done = nil, nil, false;
     changed();
 end
 
@@ -396,8 +446,12 @@ function app.fill_worn()
     for _, c in ipairs(core.BAG_ORDER) do
         for _, item in ipairs(app.bags()[c] or {}) do
             local key = item.worn and planner.key(item.worn);
-            if (key and not config.plan[key] and app.equipment(item.id)) then
+            local piece = key and config.plan[key];
+            if (key and not piece and app.equipment(item.id)) then
                 config.plan[key] = T{ id = item.id, augments = T{}, done = false, was = was(item) };
+                n = n + 1;
+            elseif (piece and not piece.id and not app.misfit(piece, item.worn, item.id)) then
+                piece.id, piece.was = item.id, was(item);
                 n = n + 1;
             end
         end
@@ -418,7 +472,9 @@ local function copy_plan(plan)
     for slot, piece in pairs(plan) do
         local keys = T{};
         for i, key in ipairs(piece.augments or {}) do keys[i] = key; end
-        out[slot] = T{ id = piece.id, augments = keys, done = piece.done == true, was = piece.was };
+        local d = piece.dungeon;
+        out[slot] = T{ id = piece.id, augments = keys, done = piece.done == true, was = piece.was,
+            dungeon = d and T{ tier = d.tier, color = d.color, letter = d.letter, goal = d.goal, have = d.have } };
     end
     return out;
 end
@@ -481,8 +537,11 @@ end
 -- What the augment list needs to edit one planned piece.
 function app.piece_view(slot)
     local piece = config.plan[planner.key(slot)];
-    local view = { gear = { id = piece.id }, selected = planner.augments(piece),
+    local view = { gear = { id = piece.id or 0 }, selected = planner.augments(piece),
         equipment = app.equipment, bags = app.bags, name = app.name };
+    if (not piece.id) then   -- no item yet: nothing is ruled out but what the slot itself rules out
+        view.equipment = function () return { level = 99, slots = 2 ^ slot }; end
+    end
     function view.is_selected(augment)
         for i, key in ipairs(piece.augments) do
             if (key == augment.key) then return i; end
@@ -516,6 +575,7 @@ end
 
 -- The copy of an item a slot is about: augmented once done, else the one like the copy picked.
 local function copy_of(piece, slot)
+    if (not piece.id) then return nil; end
     local best, rank = nil, 0;
     for _, c in ipairs(core.BAG_ORDER) do
         for _, item in ipairs(app.bags()[c] or {}) do
@@ -534,6 +594,7 @@ end
 function app.ready(slot)
     local piece = config.plan[planner.key(slot)];
     if (not piece) then return nil; end
+    if (not piece.id) then return nil, 'No item yet: add one when you have it.'; end
     local ready, elsewhere, worn, rank = nil, nil, false, 0;
     for _, c in ipairs(core.BAG_ORDER) do
         for _, item in ipairs(app.bags()[c] or {}) do
@@ -559,7 +620,7 @@ function app.ready(slot)
 end
 
 function app.bring(slot)
-    if (state.moves or app.buyer.active) then return; end
+    if (state.moves or app.buyer.active or app.npc.active) then return; end
     scan(true);
     local ready, _, move = app.ready(slot);
     if (ready or not move) then return; end
@@ -601,14 +662,311 @@ end
 
 function app.done_count()
     local n = 0;
-    for _, piece in pairs(config.plan) do n = n + (piece.done and 1 or 0); end
+    for _, piece in pairs(config.plan) do n = n + ((piece.done and not piece.dungeon) and 1 or 0); end
     return n;
 end
 
 -- Puts every finished piece back on the shopping list.
 function app.reopen()
-    for _, piece in pairs(config.plan) do piece.done = false; end
+    for _, piece in pairs(config.plan) do
+        if (not piece.dungeon) then piece.done = false; end
+    end
     changed();
+end
+
+----------------------------------------------------------------
+-- dungeon augments
+----------------------------------------------------------------
+-- The nearest entity of a name: { index, id, distance }. Zone NPCs sit below index 1024.
+local found_at = {};
+local function find_entity(name)
+    local entity = memory():GetEntity();
+    local function at(i)
+        if (entity:GetRawEntity(i) ~= nil and entity:GetName(i) == name) then
+            return { index = i, id = entity:GetServerId(i), distance = math.sqrt(entity:GetDistance(i)) };
+        end
+    end
+    local best = found_at[name] and at(found_at[name]);
+    if (best and best.distance <= core.RANGE) then return best; end
+    best = nil;
+    for i = 0, 1023 do
+        local e = at(i);
+        if (e and (not best or e.distance < best.distance)) then best = e; end
+    end
+    found_at[name] = best and best.index;
+    return best;
+end
+
+app.npc = npc.new({
+    send = function (id, bytes) AshitaCore:GetPacketManager():AddOutgoingPacket(id, bytes); end,
+    now = os.clock,
+    say = say,
+    player = function () return memory():GetParty():GetMemberName(0); end,
+    find = find_entity,
+    zone = zone,
+    idle = function () return memory():GetEntity():GetStatus(my_index()) == 0; end,
+    count = function (id) return inventory_count(scan(true), id); end,
+    room = function (id)
+        local bags = scan(true);
+        if (#bags[0] < bags.sizes[0]) then return true; end
+        local item = resource(id);
+        for _, held in ipairs(bags[0]) do
+            if (held.id == id and held.count < (item and item.StackSize or 1)) then return true; end
+        end
+        return false;
+    end,
+    stack = function (index)
+        for _, item in ipairs(scan(true)[0]) do
+            if (item.index == index) then return item.id, item.count, item.flags == 0 and not item.equipped; end
+        end
+    end,
+    stored = function (name, n)
+        if (state.bank) then state.bank[name] = (state.bank[name] or 0) + n; end
+    end,
+    banked = function (counts) state.bank = counts; end,
+    took = function (name, n)
+        if (state.bank) then state.bank[name] = math.max(0, (state.bank[name] or 0) - n); end
+    end,
+    badges = function (n) state.badges = n; end,
+});
+
+function app.bank() return state.bank; end
+function app.badges() return state.badges; end
+function app.badge_limit() return config.badge_limit; end
+function app.set_badge_limit(value)
+    config.badge_limit = math.min(math.max(0, math.floor(value)), 999999999);
+    changed();
+end
+
+function app.dungeon_rows() return dungeon.rows(config.plan, app.bags(), state.bank); end
+
+local function level_of(id)
+    if (not id) then return 99; end
+    local equipment = app.equipment(id);
+    return equipment and equipment.level or 0;
+end
+
+-- Which system a planned piece uses. A piece takes one or the other.
+function app.set_system(slot, system)
+    local piece = config.plan[planner.key(slot)];
+    if (not piece or (system == 'dungeon') == (piece.dungeon ~= nil)) then return; end
+    if (system == 'dungeon') then
+        local tier = dungeon.best_tier(level_of(piece.id));
+        if (not tier) then app.note = 'Dungeon augments need an item of Lv20 or higher.'; return; end
+        piece.dungeon = T{ tier = tier, color = 'Green', letter = 'A', goal = 'HQ', have = 'none' };
+        piece.augments = T{};
+    else
+        piece.dungeon = nil;
+    end
+    piece.done = false;
+    changed();
+end
+
+-- Changes one of tier, color, letter, goal or have.
+function app.set_dungeon(slot, field, value)
+    local piece = config.plan[planner.key(slot)];
+    local d = piece and piece.dungeon;
+    if (not d or d[field] == value) then return; end
+    if (field == 'tier' and level_of(piece.id) < dungeon.TIERS[value].level) then return; end
+    d[field] = value;
+    if (not dungeon.preset(d.tier, d.color, d.letter, 'NQ')) then d.letter = dungeon.letters(d.tier, d.color)[1]; end
+    piece.done = false;
+    changed();
+end
+
+-- Moves the pells and rift items the plan needs from other bags.
+function app.fetch_materials()
+    if (state.moves or app.buyer.active or app.npc.active) then return; end
+    scan(true);
+    local need = {};
+    for _, row in ipairs(app.dungeon_rows()) do need[row.id] = row.need; end
+    local moves = core.fetch_moves(state.bags, nil, dungeon.wanted(need), app.access());
+    if (#moves == 0) then app.note = 'There is nothing to move from the bags you can reach.'; return; end
+    app.note = nil;
+    state.moves = moves;
+end
+
+-- The next trade for a planned piece and the chest, or nil, why not.
+function app.dungeon_trade(slot)
+    if (state.pending) then return nil, 'waiting for the chest'; end
+    if (state.moves) then return nil, 'moving items'; end
+    if (app.npc.active) then return nil, 'talking to an NPC'; end
+    local piece = config.plan[planner.key(slot)];
+    if (not piece or not piece.dungeon) then return nil, 'no dungeon augment is planned'; end
+    if (not piece.id) then return nil, 'no item yet'; end
+    local plan, why = dungeon.trade(app.bags(), piece, app.equipment(piece.id),
+        function (item) return piece.was == was(item); end, app.name);
+    if (not plan) then return nil, why; end
+    if (zone() ~= dungeon.ZONE) then return nil, 'go to the dungeon zone'; end
+    local chest = find_entity(dungeon.CHEST);
+    if (not chest) then return nil, 'no ' .. dungeon.CHEST .. ' is here'; end
+    if (chest.distance > core.RANGE) then
+        return nil, ('walk up to the %s (%.1f yalms)'):format(dungeon.CHEST, chest.distance);
+    end
+    if (memory():GetEntity():GetStatus(my_index()) ~= 0) then return nil, 'you are busy'; end
+    plan.slot = slot;
+    return plan, nil, chest;
+end
+
+-- "Green set A (HQ, tier 5)": what to pick in the chest's menu.
+function app.choice_text(slot, quality)
+    local d = config.plan[planner.key(slot)].dungeon;
+    return ('%s set %s (%s, tier %d)'):format(d.color, d.letter, quality, d.tier);
+end
+
+function app.offer() return state.offer; end
+function app.errand() return state.errand; end
+
+function app.prepare_dungeon(slot)
+    scan(true);
+    local plan, why = app.dungeon_trade(slot);
+    if (not plan) then app.note = 'Cannot trade: ' .. why .. '.'; return; end
+    state.confirming, state.errand, state.offer, app.note = nil, nil, plan, nil;
+end
+
+function app.confirm_dungeon()
+    local shown = state.offer;
+    if (not shown or state.pending) then say('Nothing to confirm.'); return; end
+    state.offer = nil;
+    scan(true);
+    local plan, why, chest = app.dungeon_trade(shown.slot);
+    if (not plan) then say('Not sent: ' .. why .. '.'); return; end
+    if (plan.quality ~= shown.quality or not core.same_plan(shown, plan)) then
+        say('Not sent: your inventory changed. Check the list again.');
+        return;
+    end
+    local counts = {};
+    for _, item in ipairs(state.bags[0]) do counts[item.index] = item.count; end
+    for _, item in ipairs(plan.items) do item.had = counts[item.index]; end
+    AshitaCore:GetPacketManager():AddOutgoingPacket(0x36, core.trade_packet(chest.id, chest.index, plan.items));
+    state.pending = { plan = plan, at = os.clock() };
+    say(('Traded. In the chest menu choose %s.'):format(app.choice_text(plan.slot, plan.quality)));
+end
+
+function app.check_dungeon(p)
+    local piece = config.plan[planner.key(p.plan.slot)];
+    if (core.consumed(state.bags, p.plan)) then
+        state.pending = nil;
+        if (piece and piece.dungeon and piece.id == p.plan.items[1].id) then
+            dungeon.traded(piece, p.plan.quality);
+            for _, item in ipairs(state.bags[0]) do
+                if (item.index == p.plan.items[1].index and item.id == piece.id) then piece.was = was(item); end
+            end
+            settings.save();
+        end
+        say(('The chest took the materials. Check the augments on %s.'):format(app.name(p.plan.items[1].id)));
+    elseif (os.clock() - p.at > MENU_WAIT) then
+        state.pending = nil;
+        say('The chest has not taken the materials, so nothing is marked done.');
+    end
+end
+
+-- A visit to the bank or shop that would be made now, or nil and why not.
+local function priced(type, lines, cost)
+    if (cost > config.badge_limit) then
+        return nil, ('that costs %d badges and your limit is %d'):format(cost, config.badge_limit);
+    end
+    if (state.badges and cost > state.badges) then
+        return nil, ('that costs %d badges and you have %d'):format(cost, state.badges);
+    end
+    return { type = type, lines = lines, cost = cost };
+end
+
+-- What the plan is short of. type: 'return' or 'buy'.
+local function plan_order(type)
+    if (not state.bank) then return nil, 'read the bank first, so nothing is bought that you already stored'; end
+    local lines, cost = {}, 0;
+    for _, row in ipairs(app.dungeon_rows()) do
+        local count = type == 'buy' and row.buy or row.withdraw;
+        if (count > 0) then
+            lines[#lines + 1] = { name = row.name, count = count };
+            if (type == 'buy') then cost = cost + count * row.price; end
+        end
+    end
+    if (#lines == 0) then
+        return nil, type == 'buy' and 'nothing has to be bought' or 'there is nothing to take from the bank';
+    end
+    return priced(type, lines, cost);
+end
+
+-- One material and a number you chose, whatever the plan says.
+local function hand_order(type, name, count)
+    local item = dungeon.by_name[name];
+    if (not item or count < 1) then return nil, 'enter how many you want'; end
+    if (type == 'return') then
+        if (not state.bank) then return nil, 'read the bank first'; end
+        if (count > (state.bank[name] or 0)) then
+            return nil, ('you have %d banked'):format(state.bank[name] or 0);
+        end
+    end
+    return priced(type, { { name = name, count = count } }, type == 'buy' and count * item.price or 0);
+end
+
+-- Every stack of pells and rift items in the inventory, each traded to the Provisioner by itself.
+local function store_order()
+    local lines = {};
+    for _, material in ipairs(dungeon.ITEMS) do
+        for _, item in ipairs(app.bags()[0] or {}) do
+            if (item.id == material.id and item.flags == 0 and not item.equipped and item.count > 0) then
+                lines[#lines + 1] = { name = material.name, count = item.count, index = item.index };
+            end
+        end
+    end
+    if (#lines == 0) then return nil, 'there are no pells or rift items in your inventory'; end
+    return { type = 'store', lines = lines, cost = 0 };
+end
+
+-- Puts an order up for confirmation. build is run again on Confirm.
+local function prepare(build)
+    scan(true);
+    local errand, why = build();
+    if (errand) then errand.build = build; end
+    state.confirming, state.errand = nil, errand;
+    app.note = why and (why .. '.') or nil;
+end
+
+function app.prepare_errand(type)
+    if (type == 'store') then return prepare(store_order); end
+    prepare(function () return plan_order(type); end);
+end
+
+function app.prepare_hand(type, name, count)
+    prepare(function () return hand_order(type, name, count); end);
+end
+
+local function visit(errand)
+    if (state.pending or state.moves or app.buyer.active) then
+        app.note = 'Not started: a trade, a move or a purchase is running.';
+        return;
+    end
+    local ok, why = app.npc:start(errand);
+    app.note = not ok and ('Not started: ' .. why .. '.') or nil;
+end
+
+function app.read_bank()
+    state.errand = nil;
+    visit({ type = 'bank' });
+end
+
+-- Buying has to be confirmed twice.
+function app.confirm_errand()
+    local shown = state.errand;
+    if (not shown) then say('Nothing to confirm.'); return; end
+    state.errand = nil;
+    scan(true);
+    local errand = shown.build();
+    local same = errand ~= nil and #errand.lines == #shown.lines and errand.cost == shown.cost;
+    for i, line in ipairs(same and errand.lines or {}) do
+        local old = shown.lines[i];
+        same = same and line.name == old.name and line.count == old.count and line.index == old.index;
+    end
+    if (not same) then app.note = 'Not started: your inventory changed. Check the list again.'; return; end
+    if (errand.type == 'buy' and not shown.final) then
+        shown.final, state.errand = true, shown;
+        say(('Final check: this spends %d badges. Press Spend, or type /ak confirm again.'):format(shown.cost));
+        return;
+    end
+    visit(errand);
 end
 
 ----------------------------------------------------------------
@@ -759,7 +1117,10 @@ function app.confirm_buy()
         app.note = 'Not started: your inventory or prices changed. Check the list again.';
         return;
     end
-    if (state.pending or state.moves) then app.note = 'Not started: a trade or a move is running.'; return; end
+    if (state.pending or state.moves or app.npc.active) then
+        app.note = 'Not started: a trade, a move or an NPC visit is running.';
+        return;
+    end
     local ok, why = app.buyer:start(order);
     app.note = not ok and ('Not started: ' .. why .. '.') or nil;
     if (ok) then state.confirming = nil; end
@@ -796,10 +1157,16 @@ ashita.events.register('packet_in', 'packet_in_cb', function (e)
     if (e.id == 0x000A) then
         app.buyer:stop('you changed zones');
         app.buyer.menu = nil;
+        app.npc:stop('you changed zones');
+        found_at = {};
+        state.offer, state.errand = nil, nil;
         state.confirming, state.pending, state.moves, state.bags = nil, nil, nil, nil;
         state.order, state.opening = nil, nil;
         state.scanned = -10;
         app.gear = nil;
+    elseif (e.id == 0x0017) then
+        -- a menu the addon is answering is kept from the game, so no window opens for it
+        if (app.npc:receive(e.data)) then e.blocked = true; end
     elseif (e.id == 0x04C) then
         app.buyer:receive(e.data);
         if (state.opening and app.buyer:at_ah()) then state.opening, app.note = nil, nil; end
@@ -811,6 +1178,7 @@ ashita.events.register('d3d_present', 'present_cb', function ()
     check_result();
     move_step();
     app.buyer:tick();
+    app.npc:tick();
     fetcher:tick(os.clock());
     if (state.opening and os.clock() - state.opening > AH_OPEN_WAIT) then
         state.opening = nil;

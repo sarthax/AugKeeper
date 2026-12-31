@@ -73,6 +73,37 @@ function core.find_gear(bags, container, index, id)
     end
 end
 
+-- The free inventory stacks that make up a quantity: the smallest stack that covers it; failing that,
+-- the largest stacks first. nil when there is not enough. `used` slots are skipped and marked.
+function core.pick_stacks(bags, id, qty, used)
+    local stacks, total = {}, 0;
+    for _, item in ipairs(bags[0] or {}) do
+        if (item.id == id and free_item(item) and not used[item.index]) then
+            stacks[#stacks + 1] = item;
+            total = total + item.count;
+        end
+    end
+    if (total < qty) then return nil; end
+    table.sort(stacks, function (a, b)
+        if (a.count ~= b.count) then return a.count < b.count; end
+        return a.index < b.index;
+    end);
+    local out, left = {}, qty;
+    local function take(item)
+        local count = math.min(left, item.count);
+        out[#out + 1] = { index = item.index, id = id, count = count };
+        used[item.index] = true;
+        left = left - count;
+    end
+    for _, item in ipairs(stacks) do
+        if (item.count >= qty) then take(item); break; end
+    end
+    for i = #stacks, 1, -1 do
+        if (left > 0) then take(stacks[i]); end
+    end
+    return out;
+end
+
 --[[ The trade for one item and its augments: { items = { { index, id, count } }, augmented, extra,
      augments = { key } }, or nil and why not. `ref` = { container, index, id }, `gear` = { level, slots }. ]]
 function core.plan(bags, ref, gear, selected)
@@ -91,32 +122,9 @@ function core.plan(bags, ref, gear, selected)
         if (why) then return nil, augment.name .. ': ' .. why; end
         plan.augments[n] = augment.key;
         for _, need in ipairs(augment.items) do
-            local stacks, total = {}, 0;
-            for _, item in ipairs(bags[0] or {}) do
-                if (item.id == need.id and free_item(item) and not used[item.index]) then
-                    stacks[#stacks + 1] = item;
-                    total = total + item.count;
-                end
-            end
-            if (total < need.qty) then return nil, 'catalysts are missing from your inventory', need.id; end
-            -- The smallest stack that covers it; failing that, the largest stacks first.
-            table.sort(stacks, function (a, b)
-                if (a.count ~= b.count) then return a.count < b.count; end
-                return a.index < b.index;
-            end);
-            local left = need.qty;
-            local function take(item)
-                local count = math.min(left, item.count);
-                plan.items[#plan.items + 1] = { index = item.index, id = need.id, count = count };
-                used[item.index] = true;
-                left = left - count;
-            end
-            for _, item in ipairs(stacks) do
-                if (item.count >= need.qty) then take(item); break; end
-            end
-            for i = #stacks, 1, -1 do
-                if (left > 0) then take(stacks[i]); end
-            end
+            local stacks = core.pick_stacks(bags, need.id, need.qty, used);
+            if (not stacks) then return nil, 'catalysts are missing from your inventory', need.id; end
+            for _, stack in ipairs(stacks) do plan.items[#plan.items + 1] = stack; end
         end
     end
     if (#plan.items > core.TRADE_SLOTS) then
